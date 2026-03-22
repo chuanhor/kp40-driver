@@ -28,7 +28,7 @@ fn main() {
                         
                         match device.open() {
                             Ok(mut handle) => {
-                                if let Err(e) = test_driver(&mut handle) {
+                                if let Err(e) = run_driver(&mut handle) {
                                     eprintln!("🔌 Connection lost or Busy: {:?}", e);
                                 }
                             }
@@ -53,26 +53,68 @@ fn io_to_rusb(e: std::io::Error) -> rusb::Error {
     rusb::Error::Other
 }
 
-fn test_driver(handle: &mut DeviceHandle<Context>) -> rusb::Result<()> {
-    // 1. THE FIX: Kick the kernel out and claim the interface
-    // Without this, you get the "Busy" error every time.
-    handle.set_auto_detach_kernel_driver(true).ok(); 
-    handle.claim_interface(0)?; 
+fn run_driver(handle: &mut DeviceHandle<Context>) -> rusb::Result<()> {
+    println!("running driver ... ");
+    // 1. Force Auto-Detach (Essential for hijacking from kernel)
+    let _ = handle.set_auto_detach_kernel_driver(true);
+
+    // 2. The Brute Force Claim Loop
+    println!("🛠️  Attempting to snatch device from Kernel...");
+    let mut claimed = false;
+    for _ in 0..10 { // Try 10 times
+        match handle.claim_interface(0) {
+            Ok(_) => {
+                claimed = true;
+                break;
+            }
+            Err(rusb::Error::Busy) => {
+                // If busy, manually try to detach and wait 100ms
+                let _ = handle.detach_kernel_driver(0);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    if !claimed {
+        return Err(rusb::Error::Busy);
+    }
+
+    // 3. Hardware Reset (Clear any hanging states)
+    handle.reset().ok();
+    std::thread::sleep(Duration::from_millis(200));
+
+    println!("✅ Interface claimed successfully.");
 
     println!("👀 Reading Raw Bytes (Press Ctrl+C to stop)...");
 
-    let xbox_id = InputId::new(BusType::BUS_USB, 0x045E, 0x028E, 0x0114);
-
-    let standard_abs = AbsInfo::new(128, 0, 255, 0, 0, 0); // (value, min, max, fuzz, flat, res)
-    let hat_abs = AbsInfo::new(0, -1, 1, 0, 0, 0);
+    //let xbox_id = InputId::new(BusType::BUS_USB, 0x045E, 0x028E, 0x0114);
+    let xbox_id = InputId::new(BusType::BUS_BLUETOOTH, 0x045E, 0x0B13, 0x0515);
 
     // 4. BUILD THE VIRTUAL XBOX PAD
     let mut keys = AttributeSet::<KeyCode>::new();
     let btn_list = [
-        KeyCode::BTN_SOUTH, KeyCode::BTN_EAST, KeyCode::BTN_WEST, KeyCode::BTN_NORTH,
-        KeyCode::BTN_TL, KeyCode::BTN_TR, KeyCode::BTN_SELECT, KeyCode::BTN_START,
-        KeyCode::BTN_MODE, KeyCode::BTN_THUMBL, KeyCode::BTN_THUMBR,
+        KeyCode::BTN_SOUTH, 
+        KeyCode::BTN_EAST, 
+        KeyCode::BTN_WEST, 
+        KeyCode::BTN_NORTH,
+        KeyCode::BTN_TL, 
+        KeyCode::BTN_TR, 
+        KeyCode::BTN_SELECT, 
+        KeyCode::BTN_START,
+        KeyCode::BTN_MODE, 
+        KeyCode::BTN_THUMBL, 
+        KeyCode::BTN_THUMBR,
     ];
+
+    for b in btn_list { 
+        keys.insert(b); 
+    }
+
+    // Ensure all standard Xbox axes are present
+    let standard_abs = AbsInfo::new(128, 0, 255, 0, 0, 0); 
+    let trigger_abs = AbsInfo::new(0, 0, 255, 0, 0, 0); // Triggers start at 0
+    let hat_abs = AbsInfo::new(0, -1, 1, 0, 0, 0);
 
     let mut virtual_device = VirtualDevice::builder()
         .map_err(io_to_rusb)?
@@ -82,13 +124,27 @@ fn test_driver(handle: &mut DeviceHandle<Context>) -> rusb::Result<()> {
         .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisCode::ABS_Y, standard_abs)).map_err(io_to_rusb)?
         .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisCode::ABS_RX, standard_abs)).map_err(io_to_rusb)?
         .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisCode::ABS_RY, standard_abs)).map_err(io_to_rusb)?
-        .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisCode::ABS_Z, standard_abs)).map_err(io_to_rusb)?
-        .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisCode::ABS_RZ, standard_abs)).map_err(io_to_rusb)?
+        // Triggers are ABS_Z and ABS_RZ on Xbox 360 drivers
+        .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisCode::ABS_Z, trigger_abs)).map_err(io_to_rusb)?
+        .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisCode::ABS_RZ, trigger_abs)).map_err(io_to_rusb)?
         .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisCode::ABS_HAT0X, hat_abs)).map_err(io_to_rusb)?
         .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisCode::ABS_HAT0Y, hat_abs)).map_err(io_to_rusb)?
         .input_id(xbox_id)
-        //.with_ff(&ff_effects).map_err(io_to_rusb)?
-        .build().map_err(io_to_rusb)?;
+        .build().map_err(io_to_rusb)?; 
+
+    // 2. THE CRITICAL INITIAL CALIBRATION STATE
+    // This tells Steam: "I am a real controller, my sticks are centered, I am ready."
+    println!("✨ Sending initial neutral state to Steam...");
+    let init_evs = [
+        InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_X.0, 128),
+        InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_Y.0, 128),
+        InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_RX.0, 128),
+        InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_RY.0, 128),
+        InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_Z.0, 0),
+        InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_RZ.0, 0),
+        InputEvent::new(EventType::SYNCHRONIZATION.0, 0, 0),
+    ];
+    virtual_device.emit(&init_evs).ok();
     
     let mut buf = [0u8; 64];
     let mut last_buf = [0u8; 64];
@@ -103,6 +159,8 @@ fn test_driver(handle: &mut DeviceHandle<Context>) -> rusb::Result<()> {
                     let dpad_raw = buf[2];
                     let b1 = buf[3];
                     let b2 = buf[4];
+                    
+                    println!("b1: {}, b2: {}, b1 output: {}", b1, b2, if (b1 & 0x08) != 0 {1} else {0});
 
                     let mut evs = Vec::new();
                     // ABXY
@@ -110,12 +168,30 @@ fn test_driver(handle: &mut DeviceHandle<Context>) -> rusb::Result<()> {
                     evs.push(InputEvent::new(EventType::KEY.0, KeyCode::BTN_EAST.code(), if (b1 & 0x02) != 0 {1} else {0}));
                     evs.push(InputEvent::new(EventType::KEY.0, KeyCode::BTN_WEST.code(), if (b1 & 0x08) != 0 {1} else {0}));
                     evs.push(InputEvent::new(EventType::KEY.0, KeyCode::BTN_NORTH.code(), if (b1 & 0x10) != 0 {1} else {0}));
+
+                    //LB RB
+                    evs.push(InputEvent::new(EventType::KEY.0, evdev::KeyCode::BTN_TL.code(), if (b1 & 0x40) != 0 {1} else {0}));
+                    evs.push(InputEvent::new(EventType::KEY.0, evdev::KeyCode::BTN_TR.code(), if (b1 & 0x80) != 0 {1} else {0}));
+
+                    //L3 R3
+                    evs.push(InputEvent::new(EventType::KEY.0, evdev::KeyCode::BTN_THUMBL.code(), if (b2 & 0x20) != 0 {1} else {0}));
+                    evs.push(InputEvent::new(EventType::KEY.0, evdev::KeyCode::BTN_THUMBR.code(), if (b2 & 0x40) != 0 {1} else {0}));
+
+                    
+                    //Select, Start, Mode
+                    evs.push(InputEvent::new(EventType::KEY.0, evdev::KeyCode::BTN_SELECT.code(), if (b2 & 0x04) != 0 {1} else {0}));
+                    evs.push(InputEvent::new(EventType::KEY.0, evdev::KeyCode::BTN_START.code(), if (b2 & 0x08) != 0 {1} else {0}));
+                    evs.push(InputEvent::new(EventType::KEY.0, evdev::KeyCode::BTN_MODE.code(), if (b2 & 0x10) != 0 {1} else {0}));
                     
                     // Sticks
                     evs.push(InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_X.0, buf[5] as i32));
                     evs.push(InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_Y.0, buf[6] as i32));
                     evs.push(InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_RX.0, buf[7] as i32));
                     evs.push(InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_RY.0, buf[8] as i32));
+                    
+                    //L2 R2
+                    evs.push(InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_Z.0, buf[9] as i32));
+                    evs.push(InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_RZ.0, buf[10] as i32));
 
                     // D-Pad
                     let (mut hx, mut hy) = (0, 0);
@@ -127,137 +203,30 @@ fn test_driver(handle: &mut DeviceHandle<Context>) -> rusb::Result<()> {
                     evs.push(InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_HAT0X.0, hx));
                     evs.push(InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_HAT0Y.0, hy));
 
+                    // 🚨 THE CRITICAL FIX: Add Synchronization Report
+                    evs.push(InputEvent::new(EventType::SYNCHRONIZATION.0, 0, 0));
+
                     virtual_device.emit(&evs).ok();
                     last_buf.copy_from_slice(&buf);
 
-                    last_buf[..len].copy_from_slice(&buf[..len]);
                 }
             },
-            Err(rusb::Error::Timeout) => (), 
+            Err(rusb::Error::NoDevice) | Err(rusb::Error::Io) => {
+                // 🚨 THE DISCONNECT HANDLER 🚨
+                println!("🔌 Controller Disconnected! Cleaning up connections...");
+                
+                // 1. Explicitly give the interface back to the OS
+                let _ = handle.release_interface(0);
+                
+                // 2. Return Ok(()) so the function exits normally.
+                // Rust will now automatically destroy `virtual_device`, removing the Xbox pad from Steam!
+                return Ok(()); 
+            },
             Err(e) => {
-                eprintln!("❌ Connection lost: {:?}", e);
+                eprintln!("❌ Unexpected error: {:?}", e);
+                let _ = handle.release_interface(0);
                 return Err(e);
             }
         }
     } 
-}
-
-
-fn run_driver(handle: &mut DeviceHandle<Context>) -> rusb::Result<()> {
-    // 1. THE HIJACK: Automatically kick 'usbhid' off the device
-    // 3. Manual Fallback: Explicitly kick usbhid off interface 0
-    match handle.detach_kernel_driver(0) {
-        Ok(_) => println!("🛠️ Kernel driver detached manually."),
-        Err(rusb::Error::NotFound) => println!("✅ Interface was already free."),
-        Err(e) => {
-            eprintln!("⚠️ Detach warning: {:?} (This is often okay if auto-detach is on)", e);
-        }
-    }
-
-    // 4. Claim the interface: This makes you the "First Listener"
-    handle.set_active_configuration(1).ok();
-    handle.claim_interface(0).map_err(|e| {
-        eprintln!("❌ Failed to claim interface! Resource is still busy: {:?}", e);
-        e
-    })?;
-
-    // 2. Hardware Reset
-    handle.reset().ok();
-    std::thread::sleep(Duration::from_millis(200));
-
-    // 3. Claim Interface
-    handle.claim_interface(0)?;
-    println!("🏆 Handshake Successful! We are the Primary Listener.");
-
-    // 4. BUILD THE VIRTUAL XBOX PAD
-    let mut keys = AttributeSet::<KeyCode>::new();
-    let btn_list = [
-        KeyCode::BTN_SOUTH, KeyCode::BTN_EAST, KeyCode::BTN_WEST, KeyCode::BTN_NORTH,
-        KeyCode::BTN_TL, KeyCode::BTN_TR, KeyCode::BTN_SELECT, KeyCode::BTN_START,
-        KeyCode::BTN_MODE, KeyCode::BTN_THUMBL, KeyCode::BTN_THUMBR,
-    ];
-    for b in btn_list { keys.insert(b); }
-
-    let mut ff_effects = AttributeSet::<evdev::FFEffectCode>::new();
-    ff_effects.insert(evdev::FFEffectCode::FF_RUMBLE);
-
-    let standard_abs = AbsInfo::new(0, 255, 0, 0, 0, 0);
-    let hat_abs = AbsInfo::new(-1, 1, 0, 0, 0, 0);
-    let xbox_id = InputId::new(BusType::BUS_USB, 0x045E, 0x028E, 0x0114);
-
-    let mut virtual_device = VirtualDevice::builder()
-        .map_err(io_to_rusb)?
-        .name("Xbox 360 Controller")
-        .with_keys(&keys).map_err(io_to_rusb)?
-        .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisCode::ABS_X, standard_abs)).map_err(io_to_rusb)?
-        .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisCode::ABS_Y, standard_abs)).map_err(io_to_rusb)?
-        .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisCode::ABS_RX, standard_abs)).map_err(io_to_rusb)?
-        .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisCode::ABS_RY, standard_abs)).map_err(io_to_rusb)?
-        .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisCode::ABS_Z, standard_abs)).map_err(io_to_rusb)?
-        .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisCode::ABS_RZ, standard_abs)).map_err(io_to_rusb)?
-        .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisCode::ABS_HAT0X, hat_abs)).map_err(io_to_rusb)?
-        .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisCode::ABS_HAT0Y, hat_abs)).map_err(io_to_rusb)?
-        .input_id(xbox_id)
-        //.with_ff(&ff_effects).map_err(io_to_rusb)?
-        .build().map_err(io_to_rusb)?;
-
-    let mut buf = [0u8; 64];
-    let mut last_buf = [0u8; 64];
-
-    loop {
-        // 1. INPUT (Controller -> Virtual Pad)
-        match handle.read_interrupt(ENDPOINT_IN, &mut buf, Duration::from_millis(5)) {
-            Ok(len) => {
-                if buf[..len] != last_buf[..len] {
-                    println!("📥 Raw Data: {:02X?}", &buf[..len]);
-
-                    let dpad_raw = buf[2];
-                    let b1 = buf[3];
-                    let b2 = buf[4];
-
-                    let mut evs = Vec::new();
-                    // ABXY
-                    evs.push(InputEvent::new(EventType::KEY.0, KeyCode::BTN_SOUTH.code(), if (b1 & 0x01) != 0 {1} else {0}));
-                    evs.push(InputEvent::new(EventType::KEY.0, KeyCode::BTN_EAST.code(), if (b1 & 0x02) != 0 {1} else {0}));
-                    evs.push(InputEvent::new(EventType::KEY.0, KeyCode::BTN_WEST.code(), if (b1 & 0x08) != 0 {1} else {0}));
-                    evs.push(InputEvent::new(EventType::KEY.0, KeyCode::BTN_NORTH.code(), if (b1 & 0x10) != 0 {1} else {0}));
-                    
-                    // Sticks
-                    evs.push(InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_X.0, buf[5] as i32));
-                    evs.push(InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_Y.0, buf[6] as i32));
-                    evs.push(InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_RX.0, buf[7] as i32));
-                    evs.push(InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_RY.0, buf[8] as i32));
-
-                    // D-Pad
-                    let (mut hx, mut hy) = (0, 0);
-                    match dpad_raw {
-                        0 => hy = -1, 1 => { hy = -1; hx = 1 }, 2 => hx = 1,
-                        3 => { hy = 1; hx = 1 }, 4 => hy = 1, 5 => { hy = 1; hx = -1 },
-                        6 => hx = -1, 7 => { hy = -1; hx = -1 }, _ => ()
-                    }
-                    evs.push(InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_HAT0X.0, hx));
-                    evs.push(InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_HAT0Y.0, hy));
-
-                    virtual_device.emit(&evs).ok();
-                    last_buf.copy_from_slice(&buf);
-                }
-            }
-            Err(rusb::Error::Timeout) => (),
-            Err(_) => return Ok(()), // Disconnected
-        }
-
-        // 2. RUMBLE (Virtual Pad -> Hardware)
-        match virtual_device.fetch_events() {
-            Ok(events) => {
-                for event in events {
-                    if event.event_type() == EventType::FORCEFEEDBACK {
-                        println!("💓 Rumble Triggered!");
-                        let rumble_packet = [0x03, 0x01, 0x08, 0x00, 0x00, 0x08, 0x00, 0x7F, 0x7F];
-                        let _ = handle.write_interrupt(ENDPOINT_OUT, &rumble_packet, Duration::from_millis(10));
-                    }
-                }
-            }
-            _ => (), // Ignore WouldBlock
-        }
-    }
 }

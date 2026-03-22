@@ -15,7 +15,7 @@ fn main() {
     loop {
         if let Some(mut handle) = context.open_device_with_vid_pid(VID_ACTIVE, PID) {
             println!("\n🎮 Controller Online! Rumble Bridge Active.");
-            if let Err(e) = test_driver(&mut handle) {
+            if let Err(e) = run_driver(&mut handle) {
                 eprintln!("\n🔌 Error 1: {:?}", e);
             }
         }
@@ -28,7 +28,7 @@ fn io_to_rusb(e: std::io::Error) -> rusb::Error {
     rusb::Error::Other
 }
 
-fn test_driver(handle: &mut DeviceHandle<Context>) -> rusb::Result<()> {
+fn run_driver(handle: &mut DeviceHandle<Context>) -> rusb::Result<()> {
     // Basic setup to ensure we have access
     handle.detach_kernel_driver(0).ok();
     handle.claim_interface(0).ok();
