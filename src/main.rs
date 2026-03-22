@@ -1,7 +1,7 @@
 use rusb::{Context, DeviceHandle, UsbContext};
 use std::time::Duration;
 use evdev::uinput::VirtualDevice;
-use evdev::{AttributeSet, InputEvent, AbsoluteAxisCode, UinputAbsSetup, EventType, AbsInfo, BusType, InputId, KeyCode};
+use evdev::{AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, EventType, FFEffectCode, InputEvent, InputId, KeyCode, UinputAbsSetup};
 
 // BEITONG IDs
 const VID: u16 = 0x20BC;
@@ -116,6 +116,9 @@ fn run_driver(handle: &mut DeviceHandle<Context>) -> rusb::Result<()> {
     let trigger_abs = AbsInfo::new(0, 0, 255, 0, 0, 0); // Triggers start at 0
     let hat_abs = AbsInfo::new(0, -1, 1, 0, 0, 0);
 
+    //let mut ff_effects = AttributeSet::<FFEffectCode>::new();
+    //ff_effects.insert(FFEffectCode::FF_RUMBLE);
+
     let mut virtual_device = VirtualDevice::builder()
         .map_err(io_to_rusb)?
         .name("Xbox 360 Controller")
@@ -129,6 +132,8 @@ fn run_driver(handle: &mut DeviceHandle<Context>) -> rusb::Result<()> {
         .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisCode::ABS_RZ, trigger_abs)).map_err(io_to_rusb)?
         .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisCode::ABS_HAT0X, hat_abs)).map_err(io_to_rusb)?
         .with_absolute_axis(&UinputAbsSetup::new(AbsoluteAxisCode::ABS_HAT0Y, hat_abs)).map_err(io_to_rusb)?
+        //.with_ff(&ff_effects).map_err(io_to_rusb)?
+        //.with_ff_effects_max(16)
         .input_id(xbox_id)
         .build().map_err(io_to_rusb)?; 
 
@@ -166,8 +171,10 @@ fn run_driver(handle: &mut DeviceHandle<Context>) -> rusb::Result<()> {
                     // ABXY
                     evs.push(InputEvent::new(EventType::KEY.0, KeyCode::BTN_SOUTH.code(), if (b1 & 0x01) != 0 {1} else {0}));
                     evs.push(InputEvent::new(EventType::KEY.0, KeyCode::BTN_EAST.code(), if (b1 & 0x02) != 0 {1} else {0}));
-                    evs.push(InputEvent::new(EventType::KEY.0, KeyCode::BTN_WEST.code(), if (b1 & 0x08) != 0 {1} else {0}));
-                    evs.push(InputEvent::new(EventType::KEY.0, KeyCode::BTN_NORTH.code(), if (b1 & 0x10) != 0 {1} else {0}));
+
+                    //not very sure why this flipped
+                    evs.push(InputEvent::new(EventType::KEY.0, KeyCode::BTN_NORTH.code(), if (b1 & 0x08) != 0 {1} else {0}));
+                    evs.push(InputEvent::new(EventType::KEY.0, KeyCode::BTN_WEST.code(), if (b1 & 0x10) != 0 {1} else {0}));
 
                     //LB RB
                     evs.push(InputEvent::new(EventType::KEY.0, evdev::KeyCode::BTN_TL.code(), if (b1 & 0x40) != 0 {1} else {0}));
